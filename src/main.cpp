@@ -8,7 +8,8 @@
 #define PIN_MISO 7  // 主机输入/从机输出
 
 // 传感器数量配置（1或多个，菊花链模式）
-#define SENSOR_COUNT 16
+#define MAX_SENSORS 16
+static uint8_t sensorCount = MAX_SENSORS;
 
 // 16bit帧外模式命令集（参考文档6.3.2.4）
 #define CMD_READ_PRESSURE  0x2000  // 请求压力+诊断信息
@@ -17,9 +18,11 @@
 #define CMD_POWER_DOWN     0xA000  // 触发掉电模式
 #define CMD_DIAG_RESET     0x1000  // 诊断复位位（bit12=1）
 
+static uint16_t currentCommand = CMD_READ_PRESSURE;
+
 // SPI配置参数（参考文档6.2.1和6.2.3）
 #define SPI_CLOCK 1000000  // 1MHz时钟（0.1-5MHz范围内）
-#define SPI_MODE 1         // CPOL=0, CPHA=1
+#define SPI_MODE_SETTING SPI_MODE1         // CPOL=0, CPHA=1
 
 SPIClass *hspi = NULL;
 
@@ -55,9 +58,11 @@ void setup() {
   digitalWrite(PIN_NCS, HIGH);  // 初始化为高电平（非激活）
   delay(100);
 
-  Serial.println("SMP581 16bit帧外模式菊花链测试启动");
-  Serial.printf("传感器数量: %d\n", SENSOR_COUNT);
-  Serial.println("测试模式: 0-菊花链交替 1-全压力 2-全温度 3-健康检查 4-错误统计");
+  Serial.println("SMP581 16-bit out-of-frame daisy-chain test started");
+  Serial.printf("Sensor count: %d\n", sensorCount);
+  Serial.println("Serial command mode ready");
+  Serial.println("Use AA + command. Examples: AAA05, AAB2000");
+  Serial.println("SPI mode: CPOL=0, CPHA=1 (MODE1)");
   Serial.println("========================================");
 }
 
@@ -83,7 +88,7 @@ void calculateStats(uint16_t* rxData, bool isPressure, SensorStats* stats) {
   float minVal = 999999.0f;
   float maxVal = -999999.0f;
   
-  for (uint8_t i = 0; i < SENSOR_COUNT; i++) {
+  for (uint8_t i = 0; i < sensorCount; i++) {
     stats->validSensors++;
     float value = isPressure ? parsePressure(rxData[i]) : parseTemperature(rxData[i]);
     
@@ -108,34 +113,33 @@ void calculateStats(uint16_t* rxData, bool isPressure, SensorStats* stats) {
 // 显示传感器数据表格
 void displaySensorTable(uint16_t* rxData, bool isPressure, const char* title) {
   Serial.println(title);
-  Serial.println("┌────────┬──────────┬────────────────┬──────────────┐");
-  Serial.println("│ 传感器 │   数值   │     诊断       │   校验状态   │");
-  Serial.println("├────────┼──────────┼────────────────┼──────────────┤");
+  Serial.println("+--------+----------+----------------+-----------+--------+");
+  Serial.println("| Sensor |  Value   |  Diagnostic    |  Status   |  Raw   |");
+  Serial.println("+--------+----------+----------------+-----------+--------+");
   
-  for (uint8_t i = 0; i < SENSOR_COUNT; i++) {
-    Serial.printf("│  %02d    │", i+1);
-    
-    if (isPressure) {
-      Serial.printf(" %7.2f  │", parsePressure(rxData[i]));
-    } else {
-      Serial.printf(" %7.2f  │", parseTemperature(rxData[i]));
-    }
-    Serial.printf(" %-14s │     正常     │\n", getDiagnosticInfo(rxData[i]));
+  for (uint8_t i = 0; i < sensorCount; i++) {
+    float value = isPressure ? parsePressure(rxData[i]) : parseTemperature(rxData[i]);
+    Serial.printf("|  %02d    | %7.2f  | %-14s | %-9s | 0x%04X |\n",
+                  i+1,
+                  value,
+                  getDiagnosticInfo(rxData[i]),
+                  "OK",
+                  rxData[i]);
   }
   
-  Serial.println("└────────┴──────────┴────────────────┴──────────────┘");
+  Serial.println("+--------+----------+----------------+-----------+--------+");
   
   // 显示统计信息
   SensorStats stats = {0};
   calculateStats(rxData, isPressure, &stats);
   
   if (stats.validSensors > 0) {
-    Serial.printf("统计: 有效传感器 %d/%d", stats.validSensors, SENSOR_COUNT);
+    Serial.printf("Stats: valid sensors %d/%d", stats.validSensors, sensorCount);
     if (isPressure) {
-      Serial.printf(" | 压力范围: %.2f-%.2f kPa | 平均: %.2f kPa\n", 
+      Serial.printf(" | Pressure range: %.2f-%.2f kPa | Avg: %.2f kPa\n", 
                    stats.minPressure, stats.maxPressure, stats.avgPressure);
     } else {
-      Serial.printf(" | 温度范围: %.2f-%.2f °C | 平均: %.2f °C\n", 
+      Serial.printf(" | Temperature range: %.2f-%.2f C | Avg: %.2f C\n", 
                    stats.minTemperature, stats.maxTemperature, stats.avgTemperature);
     }
   }
@@ -145,8 +149,8 @@ void displaySensorTable(uint16_t* rxData, bool isPressure, const char* title) {
 // SPI数据传输函数（支持菊花链，带重试机制）
 bool spiTransfer(uint16_t *txBuf, uint16_t *rxBuf, uint8_t len) {
   // 参数验证
-  if (!txBuf || !rxBuf || len == 0 || len > SENSOR_COUNT) {
-    Serial.println("错误: SPI传输参数无效");
+  if (!txBuf || !rxBuf || len == 0 || len > MAX_SENSORS) {
+    Serial.println("Error: Invalid SPI transfer parameters");
     errorStats.communicationErrors++;
     return false;
   }
@@ -156,14 +160,14 @@ bool spiTransfer(uint16_t *txBuf, uint16_t *rxBuf, uint8_t len) {
   for (uint8_t retry = 0; retry < MAX_RETRY_COUNT; retry++) {
     if (retry > 0) {
       errorStats.retryCount++;
-      Serial.printf("重试传输 %d/%d\n", retry, MAX_RETRY_COUNT-1);
+      Serial.printf("Retry transfer %d/%d\n", retry, MAX_RETRY_COUNT-1);
       delay(RETRY_DELAY_MS);
     }
     
     digitalWrite(PIN_NCS, LOW);  // 激活片选
     delayMicroseconds(10);       // 满足NCS建立时间要求
 
-    hspi->beginTransaction(SPISettings(SPI_CLOCK, MSBFIRST, SPI_MODE));
+    hspi->beginTransaction(SPISettings(SPI_CLOCK, MSBFIRST, SPI_MODE_SETTING));
     
     // 传输16位数据（每个传感器16bit）
     bool transferSuccess = true;
@@ -199,7 +203,7 @@ bool spiTransfer(uint16_t *txBuf, uint16_t *rxBuf, uint8_t len) {
   
   // 所有重试都失败
   errorStats.failedTransfers++;
-  Serial.printf("错误: SPI传输失败，已重试 %d 次\n", MAX_RETRY_COUNT);
+  Serial.printf("Error: SPI transfer failed after %d retries\n", MAX_RETRY_COUNT);
   return false;
 }
 
@@ -223,13 +227,13 @@ float parseTemperature(uint16_t data) {
 const char* getDiagnosticInfo(uint16_t data) {
   uint8_t diag = (data >> 11) & 0x1F;  // 提取bit11-bit15
   switch (diag) {
-    case 0x00: return "传感器内存错误";
-    case 0x02: return "采集链故障";
-    case 0x04: return "压力传感元件故障";
-    case 0x08: return "ADC上限";
-    case 0x10: return "ADC下限";
-    case 0x0A: return "无错误";
-    default: return "未知错误";
+    case 0x00: return "Sensor memory error";
+    case 0x02: return "Acquisition chain fault";
+    case 0x04: return "Pressure sensing element fault";
+    case 0x08: return "ADC high limit";
+    case 0x10: return "ADC low limit";
+    case 0x0A: return "No error";
+    default: return "Unknown error";
   }
 }
 
@@ -241,7 +245,7 @@ void testSingleSensor() {
   // 读取压力
   tx[0] = CMD_READ_PRESSURE;
   if (spiTransfer(tx, rx, 1)) {
-    Serial.printf("压力: %.2f kPa, 诊断: %s\n", 
+    Serial.printf("Pressure: %.2f kPa, Diagnostic: %s\n", 
                  parsePressure(rx[0]), 
                  getDiagnosticInfo(rx[0]));
   }
@@ -249,7 +253,7 @@ void testSingleSensor() {
   // 读取温度
   tx[0] = CMD_READ_TEMP;
   if (spiTransfer(tx, rx, 1)) {
-    Serial.printf("温度: %.2f °C, 诊断: %s\n", 
+    Serial.printf("Temperature: %.2f C, Diagnostic: %s\n", 
       parseTemperature(rx[0]), 
       getDiagnosticInfo(rx[0]));
   }
@@ -266,17 +270,17 @@ struct SensorData {
 
 // 读取指定传感器的数据
 bool readSensorData(uint8_t sensorIndex, uint16_t command, SensorData* data) {
-  if (sensorIndex >= SENSOR_COUNT || !data) {
+  if (sensorIndex >= sensorCount || !data) {
     return false;
   }
   
-  uint16_t tx[SENSOR_COUNT] = {0};
-  uint16_t rx[SENSOR_COUNT] = {0};
+  uint16_t tx[MAX_SENSORS] = {0};
+  uint16_t rx[MAX_SENSORS] = {0};
   
   // 只对指定传感器发送命令
   tx[sensorIndex] = command;
   
-  if (spiTransfer(tx, rx, SENSOR_COUNT)) {
+  if (spiTransfer(tx, rx, sensorCount)) {
     data->rawData = rx[sensorIndex];
     data->isValid = true;  // 简化为总是有效
     data->diagnostic = getDiagnosticInfo(rx[sensorIndex]);
@@ -297,97 +301,97 @@ bool readSensorData(uint8_t sensorIndex, uint16_t command, SensorData* data) {
 
 // 批量读取所有传感器的压力数据
 void readAllPressure() {
-  uint16_t tx[SENSOR_COUNT] = {0};
-  uint16_t rx[SENSOR_COUNT] = {0};
+  uint16_t tx[MAX_SENSORS] = {0};
+  uint16_t rx[MAX_SENSORS] = {0};
   
   // 所有传感器请求压力
-  for (uint8_t i = 0; i < SENSOR_COUNT; i++) {
+  for (uint8_t i = 0; i < sensorCount; i++) {
     tx[i] = CMD_READ_PRESSURE;
   }
   
-  if (spiTransfer(tx, rx, SENSOR_COUNT)) {
-    displaySensorTable(rx, true, "=== 所有传感器压力读取 (kPa) ===");
+  if (spiTransfer(tx, rx, sensorCount)) {
+    displaySensorTable(rx, true, "=== All Sensors Pressure (kPa) ===");
   } else {
-    Serial.println("错误: SPI传输失败!");
+    Serial.println("Error: SPI transfer failed!");
   }
 }
 
 // 批量读取所有传感器的温度数据
 void readAllTemperature() {
-  uint16_t tx[SENSOR_COUNT] = {0};
-  uint16_t rx[SENSOR_COUNT] = {0};
+  uint16_t tx[MAX_SENSORS] = {0};
+  uint16_t rx[MAX_SENSORS] = {0};
   
   // 所有传感器请求温度
-  for (uint8_t i = 0; i < SENSOR_COUNT; i++) {
+  for (uint8_t i = 0; i < sensorCount; i++) {
     tx[i] = CMD_READ_TEMP;
   }
   
-  if (spiTransfer(tx, rx, SENSOR_COUNT)) {
-    displaySensorTable(rx, false, "=== 所有传感器温度读取 (°C) ===");
+  if (spiTransfer(tx, rx, sensorCount)) {
+    displaySensorTable(rx, false, "=== All Sensors Temperature (C) ===");
   } else {
-    Serial.println("错误: SPI传输失败!");
+    Serial.println("Error: SPI transfer failed!");
   }
 }
 
 // 传感器健康检查
 void sensorHealthCheck() {
-  uint16_t tx[SENSOR_COUNT] = {0};
-  uint16_t rx[SENSOR_COUNT] = {0};
+  uint16_t tx[MAX_SENSORS] = {0};
+  uint16_t rx[MAX_SENSORS] = {0};
   
   // 读取所有传感器ID
-  for (uint8_t i = 0; i < SENSOR_COUNT; i++) {
+  for (uint8_t i = 0; i < sensorCount; i++) {
     tx[i] = CMD_READ_ID;
   }
   
-  Serial.println("=== 传感器健康检查 ===");
+  Serial.println("=== Sensor Health Check ===");
   
-  if (spiTransfer(tx, rx, SENSOR_COUNT)) {
+  if (spiTransfer(tx, rx, sensorCount)) {
     uint8_t healthySensors = 0;
-    for (uint8_t i = 0; i < SENSOR_COUNT; i++) {
-      Serial.printf("传感器%02d: ", i+1);
-      Serial.printf("ID: 0x%04X, 诊断: %s\n", 
+    for (uint8_t i = 0; i < sensorCount; i++) {
+      Serial.printf("Sensor %02d: ", i+1);
+      Serial.printf("ID: 0x%04X, Diagnostic: %s\n", 
                    rx[i], getDiagnosticInfo(rx[i]));
-      if (strcmp(getDiagnosticInfo(rx[i]), "无错误") == 0) {
+      if (strcmp(getDiagnosticInfo(rx[i]), "No error") == 0) {
         healthySensors++;
       }
     }
-    Serial.printf("健康传感器数量: %d/%d\n", healthySensors, SENSOR_COUNT);
+    Serial.printf("Healthy sensors: %d/%d\n", healthySensors, sensorCount);
   } else {
-    Serial.println("SPI传输失败!");
+    Serial.println("SPI transfer failed!");
   }
   Serial.println("=====================");
 }
 
 // 显示错误统计信息
 void displayErrorStats() {
-  Serial.println("=== 系统错误统计 ===");
-  Serial.printf("总传输次数: %lu\n", errorStats.totalTransfers);
-  Serial.printf("失败传输: %lu (%.1f%%)\n", 
+  Serial.println("=== System Error Stats ===");
+  Serial.printf("Total transfers: %lu\n", errorStats.totalTransfers);
+  Serial.printf("Failed transfers: %lu (%.1f%%)\n", 
                errorStats.failedTransfers, 
                errorStats.totalTransfers > 0 ? 
                (float)errorStats.failedTransfers * 100.0f / errorStats.totalTransfers : 0.0f);
-  Serial.printf("重试次数: %lu\n", errorStats.retryCount);
-  Serial.printf("校验错误: %lu\n", errorStats.parityErrors);
-  Serial.printf("通信错误: %lu\n", errorStats.communicationErrors);
+  Serial.printf("Retry count: %lu\n", errorStats.retryCount);
+  Serial.printf("Parity errors: %lu\n", errorStats.parityErrors);
+  Serial.printf("Communication errors: %lu\n", errorStats.communicationErrors);
   
   // 计算成功率
   float successRate = errorStats.totalTransfers > 0 ? 
                      (float)(errorStats.totalTransfers - errorStats.failedTransfers) * 100.0f / errorStats.totalTransfers : 0.0f;
-  Serial.printf("成功率: %.1f%%\n", successRate);
+  Serial.printf("Success rate: %.1f%%\n", successRate);
   
   if (successRate < 90.0f) {
-    Serial.println("警告: 通信成功率低于90%，请检查硬件连接!");
+    Serial.println("Warning: Communication success rate below 90%, check hardware connections!");
   }
   Serial.println("==================");
 }
 
 // 测试菊花链多个传感器（支持16个传感器）
 void testDaisyChain() {
-  uint16_t tx[SENSOR_COUNT] = {0};
-  uint16_t rx[SENSOR_COUNT] = {0};
+  uint16_t tx[MAX_SENSORS] = {0};
+  uint16_t rx[MAX_SENSORS] = {0};
 
   // 为16个传感器分配不同的命令（交替读取压力和温度）
-  for (uint8_t i = 0; i < SENSOR_COUNT; i++) {
+  for (uint8_t i = 0; i < sensorCount; i++) {
     if (i % 2 == 0) {
       tx[i] = CMD_READ_PRESSURE;  // 偶数传感器读取压力
     } else {
@@ -395,61 +399,102 @@ void testDaisyChain() {
     }
   }
 
-  Serial.println("=== 16传感器菊花链测试 ===");
+  Serial.println("=== 16-Sensor Daisy-Chain Test ===");
   
-  if (spiTransfer(tx, rx, SENSOR_COUNT)) {
+  if (spiTransfer(tx, rx, sensorCount)) {
     // 显示所有传感器的数据
-    for (uint8_t i = 0; i < SENSOR_COUNT; i++) {
-      Serial.printf("传感器%02d: ", i+1);
+    for (uint8_t i = 0; i < sensorCount; i++) {
+      Serial.printf("Sensor %02d: ", i+1);
       
       if (i % 2 == 0) {
         // 偶数传感器显示压力
-        Serial.printf("压力: %.2f kPa", parsePressure(rx[i]));
+        Serial.printf("Pressure: %.2f kPa", parsePressure(rx[i]));
       } else {
         // 奇数传感器显示温度
-        Serial.printf("温度: %.2f °C", parseTemperature(rx[i]));
+    Serial.printf("Temperature: %.2f C", parseTemperature(rx[i]));
       }
-      Serial.printf(", 诊断: %s\n", getDiagnosticInfo(rx[i]));
+      Serial.printf(", Diagnostic: %s\n", getDiagnosticInfo(rx[i]));
     }
   } else {
-    Serial.println("SPI传输失败!");
+    Serial.println("SPI transfer failed!");
   }
   
   Serial.println("========================");
 }
 
 // 测试模式计数器
-static uint8_t testMode = 0;
+void runAndPrint(uint16_t cmd) {
+  uint16_t tx[MAX_SENSORS] = {0};
+  uint16_t rx[MAX_SENSORS] = {0};
+  for (uint8_t i = 0; i < sensorCount; i++) tx[i] = cmd;
+  if (spiTransfer(tx, rx, sensorCount)) {
+    if (cmd == CMD_READ_PRESSURE) {
+      displaySensorTable(rx, true, "=== All Sensors Pressure (kPa) ===");
+    } else if (cmd == CMD_READ_TEMP) {
+      displaySensorTable(rx, false, "=== All Sensors Temperature (°C) ===");
+    } else if (cmd == CMD_READ_ID) {
+      Serial.println("=== Sensor IDs ===");
+      uint8_t healthySensors = 0;
+      for (uint8_t i = 0; i < sensorCount; i++) {
+        Serial.printf("Sensor %02d: ID: 0x%04X, Diagnostic: %s\n", i+1, rx[i], getDiagnosticInfo(rx[i]));
+        if (strcmp(getDiagnosticInfo(rx[i]), "No error") == 0) healthySensors++;
+      }
+      Serial.printf("Healthy sensors: %d/%d\n", healthySensors, sensorCount);
+      Serial.println("=====================");
+    } else {
+      Serial.printf("Unknown command 0x%04X\n", cmd);
+    }
+  } else {
+    Serial.println("SPI transfer failed!");
+  }
+}
+
+void processSerialInput() {
+  static String buf;
+  while (Serial.available() > 0) {
+    char c = (char)Serial.read();
+    if (c == '\r') continue;
+    if (c == '\n') {
+      String s = buf;
+      buf = "";
+      s.trim();
+      s.toUpperCase();
+      if (s.length() < 3) return;
+      if (!s.startsWith("AA")) {
+        Serial.println("Invalid header");
+        return;
+      }
+      char cmd = s.charAt(2);
+      String payload = s.substring(3);
+      if (cmd == 'A') {
+        int n = payload.toInt();
+        if (n >= 1 && n <= MAX_SENSORS) {
+          sensorCount = (uint8_t)n;
+          Serial.printf("Sensor count set to %d\n", sensorCount);
+        } else {
+          Serial.println("Invalid sensor count");
+        }
+      } else if (cmd == 'B') {
+        uint16_t v = (uint16_t)strtoul(payload.c_str(), NULL, 16);
+        if (v == CMD_READ_PRESSURE || v == CMD_READ_TEMP || v == CMD_READ_ID) {
+          currentCommand = v;
+          Serial.printf("Command set to 0x%04X\n", currentCommand);
+          runAndPrint(currentCommand);
+        } else {
+          currentCommand = v;
+          Serial.printf("Command set to 0x%04X\n", currentCommand);
+          runAndPrint(currentCommand);
+        }
+      } else {
+        Serial.println("Unknown command");
+      }
+    } else {
+      buf += c;
+    }
+  }
+}
 
 void loop() {
-  if (SENSOR_COUNT == 1) {
-    testSingleSensor();
-  } else {
-    // 循环展示不同的测试模式
-    switch (testMode) {
-      case 0:
-        testDaisyChain();  // 交替读取压力和温度
-        break;
-      case 1:
-        readAllPressure(); // 所有传感器压力
-        break;
-      case 2:
-        readAllTemperature(); // 所有传感器温度
-        break;
-      case 3:
-        // sensorHealthCheck(); // 健康检查
-        Serial.println("健康检查功能暂未启用");
-        break;
-      case 4:
-        displayErrorStats(); // 错误统计
-        break;
-      default:
-        // testMode = 0;
-        return;
-    }
-    
-    testMode = (testMode + 1) % 5; // 循环5种模式
-  }
-  
-  delay(3000);  // 3秒刷新一次，给更多时间查看输出
+  processSerialInput();
+  delay(10);
 }
