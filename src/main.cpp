@@ -476,7 +476,7 @@ void processSerialInput() {
         }
       } else if (cmd == 'B') {
         uint16_t v = (uint16_t)strtoul(payload.c_str(), NULL, 16);
-        if (v == CMD_READ_PRESSURE || v == CMD_READ_TEMP || v == CMD_READ_ID) {
+        if (v == CMD_READ_PRESSURE || v == CMD_READ_TEMP || v == CMD_READ_ID || v == CMD_POWER_DOWN) {
           currentCommand = v;
           Serial.printf("Command set to 0x%04X\n", currentCommand);
           runAndPrint(currentCommand);
