@@ -62,6 +62,8 @@ void setup() {
   Serial.printf("Sensor count: %d\n", sensorCount);
   Serial.println("Serial command mode ready");
   Serial.println("Use AA + command. Examples: AAA05, AAB2000");
+  Serial.println("Register Access: AAC<Addr> (Read), AAD<Addr><Val> (Write)");
+  Serial.println("Examples: AAC10 (Read Reg 0x10), AAD10FF (Write 0xFF to 0x10)");
   Serial.println("SPI mode: CPOL=0, CPHA=1 (MODE1)");
   Serial.println("========================================");
 }
@@ -449,6 +451,39 @@ void runAndPrint(uint16_t cmd) {
   }
 }
 
+// 读寄存器
+uint8_t spiReadRegister(uint8_t regAddr) {
+  // C和D指令要求使用SPI_MODE0 (CPOL=0, CPHA=0)
+  hspi->beginTransaction(SPISettings(SPI_CLOCK, MSBFIRST, SPI_MODE0));
+  digitalWrite(PIN_NCS, LOW);
+  
+  // 发送寄存器地址（最高位为1表示读，根据具体设备协议可能需要调整）
+  hspi->transfer(regAddr | 0x80); 
+  uint8_t value = hspi->transfer(0x00); // 发送空字节以读取数据
+  
+  digitalWrite(PIN_NCS, HIGH);
+  hspi->endTransaction();
+  
+  Serial.printf("Read Register 0x%02X: 0x%02X\n", regAddr, value);
+  return value;
+}
+
+// 写寄存器
+void spiWriteRegister(uint8_t regAddr, uint8_t value) {
+  // C和D指令要求使用SPI_MODE0 (CPOL=0, CPHA=0)
+  hspi->beginTransaction(SPISettings(SPI_CLOCK, MSBFIRST, SPI_MODE0));
+  digitalWrite(PIN_NCS, LOW);
+  
+  // 发送寄存器地址（最高位为0表示写，根据具体设备协议可能需要调整）
+  hspi->transfer(regAddr & 0x7F);
+  hspi->transfer(value);
+  
+  digitalWrite(PIN_NCS, HIGH);
+  hspi->endTransaction();
+  
+  Serial.printf("Write Register 0x%02X: 0x%02X\n", regAddr, value);
+}
+
 void processSerialInput() {
   static String buf;
   while (Serial.available() > 0) {
@@ -476,7 +511,7 @@ void processSerialInput() {
         }
       } else if (cmd == 'B') {
         uint16_t v = (uint16_t)strtoul(payload.c_str(), NULL, 16);
-        if (v == CMD_READ_PRESSURE || v == CMD_READ_TEMP || v == CMD_READ_ID) {
+        if (v == CMD_READ_PRESSURE || v == CMD_READ_TEMP || v == CMD_READ_ID || v == CMD_POWER_DOWN) {
           currentCommand = v;
           Serial.printf("Command set to 0x%04X\n", currentCommand);
           runAndPrint(currentCommand);
@@ -484,6 +519,21 @@ void processSerialInput() {
           currentCommand = v;
           Serial.printf("Command set to 0x%04X\n", currentCommand);
           runAndPrint(currentCommand);
+        }
+      } else if (cmd == 'C') {
+        if (payload.length() == 2) {
+          uint8_t regAddr = (uint8_t)strtoul(payload.substring(0, 2).c_str(), NULL, 16);
+          spiReadRegister(regAddr);
+        } else {
+          Serial.println("Invalid format for Read Register. Use AAC<RegAddr>");
+        }
+      } else if (cmd == 'D') {
+        if (payload.length() == 4) {
+          uint8_t regAddr = (uint8_t)strtoul(payload.substring(0, 2).c_str(), NULL, 16);
+          uint8_t value = (uint8_t)strtoul(payload.substring(2, 4).c_str(), NULL, 16);
+          spiWriteRegister(regAddr, value);
+        } else {
+          Serial.println("Invalid format for Write Register. Use AAD<RegAddr><Value>");
         }
       } else {
         Serial.println("Unknown command");
